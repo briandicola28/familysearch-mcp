@@ -455,6 +455,18 @@ export class FamilySearchSessionClient {
     this.cooldownMs = options.cooldownMs ?? DEFAULT_COOLDOWN_MS;
   }
 
+  private recordCache = new Map<string, string[]>();
+  private imageIndexCache = new Map<string, ImageIndexPage>();
+  private static readonly MAX_CACHE_ENTRIES = 200;
+
+  private static cacheSet<V>(cache: Map<string, V>, key: string, value: V): void {
+    if (cache.size >= FamilySearchSessionClient.MAX_CACHE_ENTRIES) {
+      const oldest = cache.keys().next().value;
+      if (oldest !== undefined) cache.delete(oldest);
+    }
+    cache.set(key, value);
+  }
+
   isAuthenticated(): boolean {
     return Boolean(this.cookies);
   }
@@ -462,6 +474,8 @@ export class FamilySearchSessionClient {
   setSession(sessionId: string, fsAnid?: string, cookies?: string): void {
     this.cookies = cookies || buildCookieHeader(sessionId, fsAnid);
     this.sessionId = sessionId || extractCookieValue(this.cookies, 'fssessionid');
+    this.recordCache.clear();
+    this.imageIndexCache.clear();
   }
 
   private cookieHeader(): string {
@@ -899,8 +913,14 @@ export class FamilySearchSessionClient {
     return [...lines, ...coupleLines];
   }
 
-  async getRecord(recordId: string) {
+  async getRecord(recordId: string): Promise<string[]> {
+    return (await this.getRecordCached(recordId)).lines;
+  }
+
+  async getRecordCached(recordId: string): Promise<{ lines: string[]; cached: boolean }> {
     recordId = assertFamilySearchId(recordId, 'record ID');
+    const cached = this.recordCache.get(recordId);
+    if (cached) return { lines: cached, cached: true };
     const persona = await this.platformRequest<GedcomxRecord>(`/platform/records/personas/${recordId}`);
 
     // A persona only carries its own person; the full record (all persons and
@@ -946,7 +966,8 @@ export class FamilySearchSessionClient {
       }
     }
 
-    return lines;
+    FamilySearchSessionClient.cacheSet(this.recordCache, recordId, lines);
+    return { lines, cached: false };
   }
 
   // Read-only: the sources attached to a Family Tree person (the "Sources" tab),
@@ -1262,6 +1283,8 @@ export class FamilySearchSessionClient {
   /** The viewer's own call: citation, prev/next and every indexed record on one image. */
   async getImageIndexPage(imageId: string): Promise<ImageIndexPage> {
     imageId = parseImageId(imageId);
+    const cached = this.imageIndexCache.get(imageId);
+    if (cached) return cached;
     const imageURL = `${BASE_URL}/ark:/61903/${imageId}`;
     const data = await this.request<ImageDataResponse>(
       '/search/filmdatainfo/image-data',
@@ -1276,7 +1299,9 @@ export class FamilySearchSessionClient {
         }),
       },
     );
-    return parseImageData(imageId, data);
+    const parsed = parseImageData(imageId, data);
+    FamilySearchSessionClient.cacheSet(this.imageIndexCache, imageId, parsed);
+    return parsed;
   }
 
   /** Walks `count` images forward from imageId using each image's next link. */

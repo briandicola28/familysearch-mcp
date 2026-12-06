@@ -49,8 +49,41 @@ const persistConfig = () => {
 
 const server = new McpServer({
   name: 'familysearch',
-  version: '2.2.0',
+  version: '2.3.0',
 });
+
+const TOOL_PROFILE = (process.env.FAMILYSEARCH_TOOL_PROFILE || 'all').trim().toLowerCase();
+const DISABLED_TOOLS = new Set(
+  (process.env.FAMILYSEARCH_DISABLE_TOOLS || '')
+    .split(',')
+    .map((name) => name.trim())
+    .filter(Boolean),
+);
+const RECORDS_ONLY_TOOLS = new Set([
+  'get-current-user',
+  'search-records',
+  'search-full-text',
+  'get-record',
+  'browse-waypoints',
+  'get-image-index',
+  'list-film-images',
+  'search-catalog',
+  'download-document',
+]);
+const DEFAULT_INLINE_IMAGES = !['0', 'false', 'no'].includes(
+  (process.env.FAMILYSEARCH_INLINE_IMAGES || 'true').trim().toLowerCase(),
+);
+
+function isToolEnabled(name: string): boolean {
+  if (DISABLED_TOOLS.has(name)) return false;
+  if (TOOL_PROFILE === 'records-only') return RECORDS_ONLY_TOOLS.has(name);
+  return true;
+}
+
+const registerTool: typeof server.tool = ((name: string, ...rest: unknown[]) => {
+  if (!isToolEnabled(name)) return undefined;
+  return (server.tool as (...args: unknown[]) => unknown)(name, ...rest);
+}) as typeof server.tool;
 
 // npm run login writes the session from a separate process, so pick up a
 // newer config file instead of requiring the MCP client to be restarted.
@@ -129,6 +162,7 @@ interface DocumentDownloadResult {
   bytes: number;
   viewerUrl: string;
   highResolution: boolean;
+  alreadyDownloaded?: boolean;
 }
 
 interface FilmImagesResult {
@@ -159,7 +193,7 @@ async function downloadDocument(options: Record<string, unknown>): Promise<Docum
   return runJsonHelper<DocumentDownloadResult>(downloadDocumentScriptPath, options, 'Document download');
 }
 
-server.tool(
+registerTool(
   'set-session-cookie',
   'Authenticate using browser cookies copied from familysearch.org (DevTools console: copy(document.cookie)). Prefer login-with-browser: cookies passed here travel through the AI conversation, while login-with-browser keeps them on this machine.',
   {
@@ -212,7 +246,7 @@ server.tool(
   },
 );
 
-server.tool(
+registerTool(
   'login-with-browser',
   'Open a browser window to log in to FamilySearch and save the session cookie locally',
   {},
@@ -260,7 +294,7 @@ server.tool(
   },
 );
 
-server.tool('get-current-user', 'Get information about the currently authenticated user', {}, async () => {
+registerTool('get-current-user', 'Verify that the FamilySearch session is active and return the signed-in account info', {}, async () => {
   if (!isAuthenticated()) {
     return { content: [{ type: 'text', text: authRequiredText() }] };
   }
@@ -289,7 +323,7 @@ server.tool('get-current-user', 'Get information about the currently authenticat
   }
 });
 
-server.tool(
+registerTool(
   'search-persons',
   'Search for person records in FamilySearch',
   {
@@ -331,9 +365,9 @@ server.tool(
   },
 );
 
-server.tool(
+registerTool(
   'get-person',
-  'Get detailed information about a specific person',
+  'Read one person from the community-edited FamilySearch shared tree (names, vital facts, parents, spouses, notes). Treat tree data as a research hint, not primary evidence; follow get-person-sources or search-records to verify against original documents.',
   {
     personId: familySearchId('Person ID'),
   },
@@ -392,7 +426,7 @@ server.tool(
   },
 );
 
-server.tool(
+registerTool(
   'get-ancestors',
   'Get ancestors of a specific person',
   {
@@ -420,7 +454,7 @@ server.tool(
   },
 );
 
-server.tool(
+registerTool(
   'get-descendants',
   'Get descendants of a specific person',
   {
@@ -448,7 +482,7 @@ server.tool(
   },
 );
 
-server.tool(
+registerTool(
   'get-family',
   'Get parents, siblings, spouses (with marriage date and place) and children of a person in the Family Tree',
   {
@@ -468,7 +502,7 @@ server.tool(
   },
 );
 
-server.tool(
+registerTool(
   'get-research-suggestions',
   "List ancestors (and the root person's children) that have pending record hints (RECORD_HINTS) or FamilySearch research suggestions such as NO_SOURCES_ATTACHED, MISSING_VITAL_EVENT_YEAR or POSSIBLE_CHILD_GAP_AT_END",
   {
@@ -490,7 +524,7 @@ server.tool(
   },
 );
 
-server.tool(
+registerTool(
   'get-person-sources',
   'List the sources attached to a Family Tree person (the "Sources" tab): title, link to the original record or archive, citation, notes and when it was attached. Read-only.',
   {
@@ -510,7 +544,7 @@ server.tool(
   },
 );
 
-server.tool(
+registerTool(
   'analyze-merge',
   'Dry-run analysis of merging two Family Tree persons: shows both people, what would be copied from the duplicate, which resources conflict, and any FamilySearch warning (e.g. "must switch order"). Read-only: it never performs the merge. Merging itself must be done on familysearch.org.',
   {
@@ -550,7 +584,7 @@ server.tool(
   },
 );
 
-server.tool(
+registerTool(
   'find-duplicates',
   'Look for likely duplicate persons around a person, using the family structure: parents that look alike when a person is linked to several parent sets, and children of the same couple born the same year (confirmed or ruled out by exact birth date and place). Read-only; results are suspects to verify with analyze-merge, not conclusions.',
   {
@@ -577,9 +611,9 @@ server.tool(
   },
 );
 
-server.tool(
+registerTool(
   'get-record',
-  'Get a historical record (persona ID from search-records) with its collection, citation, image link, every person on it with their facts and extra fields (age, occupation, residence), and the relationships between them',
+  'Read one indexed historical record in full by persona ID (from search-records): collection, citation, image ARK, every named person, extra fields (age, occupation, residence), and relationships. Call once per recordId (results are cached). This is still the index, not the original scan—pass the returned Image ARK to download-document to save the scan.',
   {
     recordId: familySearchId('Record persona ID'),
   },
@@ -589,15 +623,18 @@ server.tool(
     }
 
     try {
-      const lines = await sessionClient.getRecord(recordId);
-      return { content: [{ type: 'text', text: lines.join('\n') }] };
+      const { lines, cached } = await sessionClient.getRecordCached(recordId);
+      const text = cached
+        ? `${lines.join('\n')}\n\n[Cached: already fetched in this session — do not re-fetch ${recordId}; proceed to download-document or write your output.]`
+        : lines.join('\n');
+      return { content: [{ type: 'text', text }] };
     } catch (error) {
       return { content: [{ type: 'text', text: `Error fetching record: ${formatError(error)}` }] };
     }
   },
 );
 
-server.tool(
+registerTool(
   'search-records',
   'Search indexed historical records in FamilySearch. Each hit shows its facts with places, the collection, the related persons on the record (spouse, parents, children) and the record link. Years are YYYY; use the *From/*To fields for ranges. Searching by father, mother or spouse names is often the fastest way to confirm a family. Year filters drop records indexed without a date, so retry without them before concluding a record is absent. filmNumber searches inside one film (set of register books).',
   {
@@ -664,7 +701,7 @@ server.tool(
   },
 );
 
-server.tool(
+registerTool(
   'search-full-text',
   'Search FamilySearch AI-generated full-text transcripts of unindexed document images',
   {
@@ -725,7 +762,7 @@ server.tool(
   },
 );
 
-server.tool(
+registerTool(
   'search-catalog',
   'Search the FamilySearch catalog for collections, films, image groups, books, and other holdings',
   {
@@ -764,7 +801,7 @@ server.tool(
   },
 );
 
-server.tool(
+registerTool(
   'list-film-images',
   'List addressable images in a FamilySearch film/image group (DGS), starting at a chosen image number',
   {
@@ -789,7 +826,7 @@ server.tool(
   },
 );
 
-server.tool(
+registerTool(
   'browse-waypoints',
   "Browse a collection's image folders (waypoints) the way the image viewer does: place > town > register book. Shows the folder path, its sub-folders, how many images it holds, and optionally the image IDs for a range. Start from a collection ID (e.g. 1582573), then pass a sub-folder URL; the wc= value of any image URL also works. Use the image IDs with get-image-index or get-image.",
   {
@@ -824,7 +861,7 @@ server.tool(
   },
 );
 
-server.tool(
+registerTool(
   'get-image-index',
   "Read the indexed records on one or more consecutive record images (the viewer's \"Image Index\" tab): entry and page numbers, event dates, the principals with their parents (and grandparents when indexed) and persona IDs for get-record. Walks forward with each image's next link, at the API pace (about 5 s per image), so keep count small; to find a name in a whole book, prefer search-records with filmNumber. Many images have no index at all: those come back empty and still need to be read with get-image.",
   {
@@ -866,7 +903,7 @@ server.tool(
   },
 );
 
-server.tool(
+registerTool(
   'get-image',
   'Return a record image (or a zoomed-in part of it) inline, for reading handwriting. Coordinates are 0-1 fractions of the full scan: x/y is the top-left corner, width/height the size (e.g. x 0.5, width 0.5 is the right-hand page). The output is capped at maxWidth pixels and never upscaled, so crop small to read small writing. enhance: true turns faded ink into high-contrast grayscale. Faster and lighter than download-document.',
   {
@@ -905,11 +942,12 @@ server.tool(
   },
 );
 
-server.tool(
+registerTool(
   'download-document',
-  'Fetch a FamilySearch record image (original high-resolution JPG, or PDF through the official viewer) and return it inline so it can be read. By default the file is deleted from disk right after it is returned; pass keep: true to leave it in the download folder.',
+  'Download a FamilySearch record scan (original high-resolution JPG, or PDF) and verify its file header on disk. Deduplicates by imageId inside outputDirectory. Pass keep: true to retain on disk; set inline: false (or FAMILYSEARCH_INLINE_IMAGES=false) to skip base64 image output and save tokens.',
   {
-    keep: z.boolean().optional().describe('Keep the file on disk after returning it (default false: deleted right away)'),
+    keep: z.boolean().optional().describe('Keep the file on disk after returning (default false unless inline is false, which always keeps the file)'),
+    inline: z.boolean().optional().describe('Return base64 image/PDF inline (default follows FAMILYSEARCH_INLINE_IMAGES, true unless disabled). Set false for text-only models to save tokens.'),
     imageId: z.string().optional().describe('FamilySearch 3:1 image ID or its ARK URL; alternatively use dgs plus imageNumber'),
     dgs: z.string().regex(/^\d{1,9}$/).optional().describe('DGS/image group number (use together with imageNumber)'),
     imageNumber: z.number().int().min(1).optional().describe('One-based image number within the DGS'),
@@ -927,34 +965,41 @@ server.tool(
     if (params.imageId && (params.dgs || params.imageNumber)) {
       return { content: [{ type: 'text', text: 'Use either imageId or dgs + imageNumber, not both.' }] };
     }
-    const { keep, ...downloadOptions } = params;
+    const includeInline = params.inline ?? DEFAULT_INLINE_IMAGES;
+    const keepOnDisk = Boolean(params.keep || !includeInline);
+    const { keep: _keep, inline: _inline, ...downloadOptions } = params;
     let outputPath: string | undefined;
     try {
       const result = await downloadDocument(downloadOptions);
       outputPath = result.outputPath;
-      const isPdf = result.format.startsWith('pdf');
-      const data = readFileSync(result.outputPath).toString('base64');
-      const tooBig = data.length > MAX_INLINE_BASE64;
       const lines = [
-        'FamilySearch document fetched.',
+        result.alreadyDownloaded
+          ? 'FamilySearch document already downloaded (reused verified file).'
+          : 'FamilySearch document fetched and verified.',
         `Image ID: ${result.imageId}`,
         `Format: ${result.format}${result.highResolution ? ' (original high resolution)' : ''}`,
         `Size: ${result.bytes} bytes`,
-        keep ? `Kept on disk at: ${result.outputPath}` : 'Deleted from disk after reading (pass keep: true to keep it).',
+        keepOnDisk ? `Kept on disk at: ${result.outputPath}` : 'Deleted from disk after reading (pass keep: true to keep it).',
         `Viewer: ${result.viewerUrl}`,
       ];
-      if (tooBig) lines.push('File is too large to return inline; open it in the viewer instead, or call again with keep: true.');
       const content: Array<Record<string, unknown>> = [{ type: 'text', text: lines.join('\n') }];
-      if (!tooBig) {
-        content.push(isPdf
-          ? { type: 'resource', resource: { uri: result.viewerUrl, mimeType: 'application/pdf', blob: data } }
-          : { type: 'image', data, mimeType: 'image/jpeg' });
+      if (includeInline) {
+        const isPdf = result.format.startsWith('pdf');
+        const data = readFileSync(result.outputPath).toString('base64');
+        if (data.length > MAX_INLINE_BASE64) {
+          lines.push('File is too large to return inline; open it in the viewer instead, or call again with keep: true.');
+          content[0] = { type: 'text', text: lines.join('\n') };
+        } else {
+          content.push(isPdf
+            ? { type: 'resource', resource: { uri: result.viewerUrl, mimeType: 'application/pdf', blob: data } }
+            : { type: 'image', data, mimeType: 'image/jpeg' });
+        }
       }
       return { content } as { content: never[] };
     } catch (error) {
       return { content: [{ type: 'text', text: `Error downloading document: ${formatError(error)}` }] };
     } finally {
-      if (outputPath && !keep) {
+      if (outputPath && !keepOnDisk) {
         try { rmSync(outputPath, { force: true }); } catch { /* best effort */ }
       }
     }

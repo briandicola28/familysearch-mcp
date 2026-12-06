@@ -614,3 +614,54 @@ test('findDuplicates drops same-year siblings whose exact birth dates differ and
     mock.restore();
   }
 });
+
+test('getRecordCached caches repeated lookups and clears on setSession', async () => {
+  const mock = mockFetch(() =>
+    json({
+      persons: [{ id: 'p1', principal: true, names: [{ nameForms: [{ fullText: 'Teodorico Di Cola' }] }] }],
+    }),
+  );
+  try {
+    const client = fastClient();
+    const first = await client.getRecordCached('QK1V-3Q9N');
+    assert.equal(first.cached, false);
+    assert.equal(mock.calls.length, 1);
+
+    const second = await client.getRecordCached('QK1V-3Q9N');
+    assert.equal(second.cached, true);
+    assert.deepEqual(second.lines, first.lines);
+    assert.equal(mock.calls.length, 1, 'cached lookup must not hit fetch again');
+
+    client.setSession('new-session', undefined, 'fssessionid=new-session');
+    const third = await client.getRecordCached('QK1V-3Q9N');
+    assert.equal(third.cached, false);
+    assert.equal(mock.calls.length, 2);
+  } finally {
+    mock.restore();
+  }
+});
+
+test('getImageIndexPage caches per imageId and clears on setSession', async () => {
+  const mock = mockFetch(() =>
+    json({
+      records: [],
+      meta: { links: { self: { offset: 5, results: 100 } } },
+    }),
+  );
+  try {
+    const client = fastClient();
+    const first = await client.getImageIndexPage('3:1:S3HT-6SDK-MF');
+    assert.equal(first.imageNumber, 5);
+    assert.equal(mock.calls.length, 1);
+
+    const second = await client.getImageIndexPage('3:1:S3HT-6SDK-MF');
+    assert.equal(second.imageNumber, 5);
+    assert.equal(mock.calls.length, 1);
+
+    client.setSession('new-session', undefined, 'fssessionid=new-session');
+    await client.getImageIndexPage('3:1:S3HT-6SDK-MF');
+    assert.equal(mock.calls.length, 2);
+  } finally {
+    mock.restore();
+  }
+});
